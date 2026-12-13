@@ -78,7 +78,7 @@ void PinyinHelper::initQuickPhrase() {
                         auto py = stringutils::join(result, ", ");
                         auto display = _("{0} ({1})", utf8::UCS4ToUTF8(c), py);
                         callback(display, display,
-                                 QuickPhraseAction::DoNothing);
+                                 QuickPhraseAction::Commit);
                     }
                     if (counter >= limit) {
                         break;
