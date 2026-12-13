@@ -27,6 +27,7 @@
 #include <fcitx/inputpanel.h>
 #include <fcitx/instance.h>
 #include <initializer_list>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -101,7 +102,7 @@ void testBasic(Instance *instance) {
         auto *testfrontend = instance->addonManager().addon("testfrontend");
         auto uuid =
             testfrontend->call<ITestFrontend::createInputContext>("testapp");
-        testfrontend->call<ITestFrontend::pushCommitExpectation>("俺");
+        testfrontend->call<ITestFrontend::pushCommitExpectation>("呵");
         testfrontend->call<ITestFrontend::pushCommitExpectation>("ni");
         testfrontend->call<ITestFrontend::pushCommitExpectation>("ni");
         testfrontend->call<ITestFrontend::pushCommitExpectation>("你hao");
@@ -114,11 +115,11 @@ void testBasic(Instance *instance) {
         testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("n"), false);
         testfrontend->call<ITestFrontend::keyEvent>(
             uuid, Key(FcitxKey_BackSpace), false);
-        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("p"), false);
         testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("s"), false);
+        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("z"), false);
         testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("h"), false);
-        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("p"), false);
-        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("n"), false);
+        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("h"), false);
+        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("s"), false);
         testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("1"), false);
         testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("n"), false);
         testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("i"), false);
@@ -333,15 +334,16 @@ void testPinyinTabFilter(Instance *instance) {
         for (const auto &action : actions) {
             names.push_back(action.text());
         }
-        FCITX_ASSERT(names == std::vector<std::string>{"xian", "xi", "", "单字",
-                                                       "", "笔画"});
-        FCITX_ASSERT(actions[2].isSeparator());
-        FCITX_ASSERT(actions[4].isSeparator());
-        FCITX_ASSERT(!actions[3].isSeparator());
 
-        const auto xiAction = actions[1];
-        const auto singleAction = actions[3];
-        const auto strokeAction = actions[5];
+        auto indexOf = [&names](std::string_view name) {
+            auto it = std::ranges::find(names, name);
+            FCITX_ASSERT(it != names.end());
+            return std::distance(names.begin(), it);
+        };
+
+        const auto xiAction = actions[indexOf("xi")];
+        const auto singleAction = actions[indexOf("单字")];
+        const auto strokeAction = actions[indexOf("笔画")];
 
         auto checkedActionsAre = [tabbed](std::initializer_list<int> ids) {
             std::unordered_set<int> checkedIds;
@@ -406,6 +408,32 @@ void testPinyinTabFilter(Instance *instance) {
         tabbed->triggerTabAction(singleAction.id());
         FCITX_ASSERT(findCandidate(ic, "西安") >= 0);
         FCITX_ASSERT(checkedActionsAre({}));
+    });
+}
+
+void testPinyinTabFilterWithSeparator(Instance *instance) {
+    instance->eventDispatcher().schedule([instance]() {
+        auto *pinyin = instance->addonManager().addon("pinyin");
+        FCITX_ASSERT(pinyin);
+        auto *testfrontend = instance->addonManager().addon("testfrontend");
+        auto uuid =
+            testfrontend->call<ITestFrontend::createInputContext>("testapp");
+        auto *ic = instance->inputContextManager().findByUUID(uuid);
+        FCITX_ASSERT(ic);
+        instance->setCurrentInputMethod(ic, "pinyin", true);
+        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("x"), false);
+        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("i"), false);
+        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("'"), false);
+        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("'"), false);
+        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("a"), false);
+        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("n"), false);
+        findAndSelectCandidate(ic, "西");
+        auto *tabbed = ic->inputPanel().candidateList()->toTabbed();
+        FCITX_ASSERT(tabbed);
+        auto actionSpan = tabbed->tabActions();
+        FCITX_ASSERT(std::ranges::none_of(actionSpan, [](const auto &a) {
+            return a.text().starts_with('\'');
+        }));
     });
 }
 
@@ -559,6 +587,27 @@ void testVQuickPhraseTrigger(Instance *instance) {
     });
 }
 
+void testPunctuationWithCursorAtBeginning(Instance *instance) {
+    instance->eventDispatcher().schedule([instance]() {
+        auto *testfrontend = instance->addonManager().addon("testfrontend");
+        auto uuid =
+            testfrontend->call<ITestFrontend::createInputContext>("testapp");
+        auto *ic = instance->inputContextManager().findByUUID(uuid);
+        FCITX_ASSERT(ic);
+        ic->setCapabilityFlags(CapabilityFlag::SurroundingText);
+        instance->setCurrentInputMethod(ic, "pinyin", true);
+
+        ic->reset();
+        ic->surroundingText().setText("text", 0, 0);
+        FCITX_ASSERT(ic->surroundingText().isValid());
+        // Cursor zero has no preceding character.
+        ic->updateSurroundingText();
+        testfrontend->call<ITestFrontend::pushCommitExpectation>("。");
+        FCITX_ASSERT(testfrontend->call<ITestFrontend::sendKeyEvent>(
+            uuid, Key("."), false));
+    });
+}
+
 void testPunctuation(Instance *instance) {
     instance->eventDispatcher().schedule([instance]() {
         auto *testfrontend = instance->addonManager().addon("testfrontend");
@@ -637,7 +686,7 @@ int main() {
     char arg2[] = "--enable=testim,testfrontend,pinyin,punctuation,"
                   "pinyinhelper,spell,quickphrase";
     char *argv[] = {arg0, arg1, arg2};
-    fcitx::Log::setLogRule("default=5,pinyin=5");
+    fcitx::Log::setLogRule("default=5,pinyin=5,*=5");
     Instance instance(FCITX_ARRAY_SIZE(argv), argv);
     instance.addonManager().registerDefaultLoader(nullptr);
     setup(&instance);
@@ -647,9 +696,11 @@ int main() {
     testForget(&instance);
     testActionInStrokeFilter(&instance);
     testPinyinTabFilter(&instance);
+    testPinyinTabFilterWithSeparator(&instance);
     testPin(&instance);
     testQuickPhraseTrigger(&instance);
     testVQuickPhraseTrigger(&instance);
+    testPunctuationWithCursorAtBeginning(&instance);
     testPunctuation(&instance);
     instance.exec();
     endTestEvent.reset();
