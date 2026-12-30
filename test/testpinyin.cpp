@@ -324,30 +324,30 @@ void testPinyinTabFilter(Instance *instance) {
         testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("a"), false);
         testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("n"), false);
         findCandidateOrDie(ic, "西安");
-        auto *tabbed = ic->inputPanel().candidateList()->toTabbed();
-        FCITX_ASSERT(tabbed);
-        auto actionSpan = tabbed->tabActions();
-        std::vector<CandidateAction> actions{actionSpan.begin(),
-                                             actionSpan.end()};
-        std::vector<std::string> names;
-        names.reserve(actions.size());
-        for (const auto &action : actions) {
-            names.push_back(action.text());
-        }
 
-        auto indexOf = [&names](std::string_view name) {
-            auto it = std::ranges::find(names, name);
-            FCITX_ASSERT(it != names.end());
-            return std::distance(names.begin(), it);
+        auto getActions = [ic]() {
+            auto *tabbed = ic->inputPanel().candidateList()->toTabbed();
+            FCITX_ASSERT(tabbed);
+            auto actionSpan = tabbed->tabActions();
+            return std::vector<CandidateAction>{actionSpan.begin(),
+                                                actionSpan.end()};
         };
-
-        const auto xiAction = actions[indexOf("xi")];
-        const auto singleAction = actions[indexOf("单字")];
-        const auto strokeAction = actions[indexOf("笔画")];
-
-        auto checkedActionsAre = [tabbed](std::initializer_list<int> ids) {
+        auto findAction = [&getActions](std::string_view name) {
+            auto actions = getActions();
+            auto it = std::ranges::find_if(actions, [name](const auto &action) {
+                return action.text() == name;
+            });
+            FCITX_ASSERT(it != actions.end()) << "Missing tab action: " << name;
+            return *it;
+        };
+        auto triggerByName = [ic, &findAction](std::string_view name) {
+            auto action = findAction(name);
+            ic->inputPanel().candidateList()->toTabbed()->triggerTabAction(
+                action.id());
+        };
+        auto checkedActionsAre = [&getActions](std::initializer_list<int> ids) {
             std::unordered_set<int> checkedIds;
-            for (const auto &action : tabbed->tabActions()) {
+            for (const auto &action : getActions()) {
                 if (action.isChecked()) {
                     checkedIds.insert(action.id());
                 }
@@ -355,59 +355,241 @@ void testPinyinTabFilter(Instance *instance) {
             return checkedIds == std::unordered_set<int>{ids};
         };
 
+        auto actions = getActions();
         FCITX_ASSERT(actions[0].text() == "xian");
-        tabbed->triggerTabAction(actions[0].id());
-        FCITX_ASSERT(findCandidate(ic, "西安") < 0);
-        FCITX_ASSERT(checkedActionsAre({actions[0].id()}));
+        FCITX_ASSERT(!actions[0].isCheckable());
+        FCITX_ASSERT(!actions[0].isChecked());
+        const auto xiAction = findAction("xi");
+        FCITX_ASSERT(!xiAction.isCheckable());
+        const auto singleAction = findAction("单字");
+        FCITX_ASSERT(singleAction.isCheckable());
+        FCITX_ASSERT(!singleAction.isChecked());
 
-        // Trigger same action again should uncheck it.
-        tabbed->triggerTabAction(actions[0].id());
-        FCITX_ASSERT(findCandidate(ic, "西安") >= 0);
+        // Pin "xian": removes "西安" and leaves no remaining pinyin actions.
+        triggerByName("xian");
+        FCITX_ASSERT(findCandidate(ic, "西安") < 0);
+        FCITX_ASSERT(findCandidate(ic, "先") >= 0);
+        actions = getActions();
+        FCITX_ASSERT(actions.size() == 3);
+        FCITX_ASSERT(actions[0].text() == "单字");
+        FCITX_ASSERT(actions[1].isSeparator());
+        FCITX_ASSERT(actions[2].text() == "笔画");
         FCITX_ASSERT(checkedActionsAre({}));
 
-        FCITX_ASSERT(xiAction.text() == "xi");
-        tabbed->triggerTabAction(xiAction.id());
+        // BackSpace unpins "xian".
+        testfrontend->call<ITestFrontend::keyEvent>(
+            uuid, Key(FcitxKey_BackSpace), false);
         FCITX_ASSERT(findCandidate(ic, "西安") >= 0);
-        FCITX_ASSERT(checkedActionsAre({xiAction.id()}));
+        FCITX_ASSERT(findAction("xian").text() == "xian");
+        FCITX_ASSERT(findAction("xi").text() == "xi");
 
-        // Pinyin and single char can be checked at the same time.
-        FCITX_ASSERT(singleAction.text() == "单字");
-        tabbed->triggerTabAction(singleAction.id());
-        FCITX_ASSERT(findCandidate(ic, "西安") < 0);
-        FCITX_ASSERT(checkedActionsAre({xiAction.id(), singleAction.id()}));
-
-        // Trigger single char action again should only uncheck itself.
-        tabbed->triggerTabAction(singleAction.id());
+        // Pin "xi": preedit updates and next tab actions advance to "an".
+        triggerByName("xi");
+        FCITX_ASSERT(ic->inputPanel().preedit().toString() == "xi an");
         FCITX_ASSERT(findCandidate(ic, "西安") >= 0);
-        FCITX_ASSERT(checkedActionsAre({xiAction.id()}));
+        FCITX_ASSERT(findAction("an").text() == "an");
+        FCITX_ASSERT(checkedActionsAre({}));
 
-        tabbed->triggerTabAction(singleAction.id());
+        // Single char filter works with pinned pinyin.
+        triggerByName("单字");
         FCITX_ASSERT(findCandidate(ic, "西安") < 0);
-        FCITX_ASSERT(checkedActionsAre({xiAction.id(), singleAction.id()}));
-
-        // Trigger pinyin action again should only uncheck itself.
-        tabbed->triggerTabAction(xiAction.id());
-        FCITX_ASSERT(findCandidate(ic, "西安") < 0);
+        FCITX_ASSERT(findCandidate(ic, "西") >= 0);
         FCITX_ASSERT(checkedActionsAre({singleAction.id()}));
 
+        // Trigger single char action again unchecks it.
+        triggerByName("单字");
+        FCITX_ASSERT(findCandidate(ic, "西安") >= 0);
+        FCITX_ASSERT(checkedActionsAre({}));
+
+        // Re-check single char, then pin "an": single char stays checked.
+        triggerByName("单字");
+        FCITX_ASSERT(findCandidate(ic, "西安") < 0);
+        triggerByName("an");
+        FCITX_ASSERT(findCandidate(ic, "西安") < 0);
+        FCITX_ASSERT(findCandidate(ic, "西") >= 0);
+        FCITX_ASSERT(ic->inputPanel().candidateList()->cursorIndex() == 0);
+        FCITX_ASSERT(checkedActionsAre({singleAction.id()}));
+        actions = getActions();
+        FCITX_ASSERT(actions.size() == 3);
+        FCITX_ASSERT(actions[0].text() == "单字");
+        FCITX_ASSERT(actions[1].isSeparator());
+        FCITX_ASSERT(actions[2].text() == "笔画");
+
         // Stroke action should not uncheck single char action.
-        tabbed->triggerTabAction(strokeAction.id());
+        triggerByName("笔画");
         FCITX_ASSERT(findCandidate(ic, "西安") < 0);
         FCITX_ASSERT(checkedActionsAre({}));
 
-        actionSpan = tabbed->tabActions();
-        actions = {actionSpan.begin(), actionSpan.end()};
+        actions = getActions();
         FCITX_ASSERT(actions.size() >= 2);
         FCITX_ASSERT(actions[actions.size() - 2].isSeparator());
         FCITX_ASSERT(actions.back().text() == "返回");
-        tabbed->triggerTabAction(actions.back().id());
+        ic->inputPanel().candidateList()->toTabbed()->triggerTabAction(
+            actions.back().id());
         FCITX_ASSERT(findCandidate(ic, "西安") < 0);
         FCITX_ASSERT(checkedActionsAre({singleAction.id()}));
 
-        // Trigger single char action again should uncheck it.
-        tabbed->triggerTabAction(singleAction.id());
+        // BackSpace with empty stroke buffer exits stroke mode without
+        // unchecking single char or unpinning pinyin.
+        triggerByName("笔画");
+        testfrontend->call<ITestFrontend::keyEvent>(
+            uuid, Key(FcitxKey_BackSpace), false);
+        FCITX_ASSERT(findCandidate(ic, "西安") < 0);
+        FCITX_ASSERT(checkedActionsAre({singleAction.id()}));
+
+        // BackSpace unpins "an" while keeping single char checked.
+        testfrontend->call<ITestFrontend::keyEvent>(
+            uuid, Key(FcitxKey_BackSpace), false);
+        FCITX_ASSERT(findAction("an").text() == "an");
+        FCITX_ASSERT(ic->inputPanel().preedit().toString() == "xi an");
+        FCITX_ASSERT(findCandidate(ic, "西安") < 0);
+        FCITX_ASSERT(checkedActionsAre({singleAction.id()}));
+
+        // Trigger single char action again unchecks it.
+        triggerByName("单字");
         FCITX_ASSERT(findCandidate(ic, "西安") >= 0);
         FCITX_ASSERT(checkedActionsAre({}));
+
+        // BackSpace unpins "xi", then deletes 'n'.
+        testfrontend->call<ITestFrontend::keyEvent>(
+            uuid, Key(FcitxKey_BackSpace), false);
+        FCITX_ASSERT(findAction("xian").text() == "xian");
+        FCITX_ASSERT(findAction("xi").text() == "xi");
+        FCITX_ASSERT(ic->inputPanel().preedit().toString() == "xian");
+        testfrontend->call<ITestFrontend::keyEvent>(
+            uuid, Key(FcitxKey_BackSpace), false);
+        FCITX_ASSERT(ic->inputPanel().preedit().toString() == "xia");
+
+        // Single char filter resets after clearing input.
+        triggerByName("单字");
+        FCITX_ASSERT(checkedActionsAre({singleAction.id()}));
+        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("Escape"), false);
+        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("x"), false);
+        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("i"), false);
+        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("a"), false);
+        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("n"), false);
+        FCITX_ASSERT(findCandidate(ic, "西安") >= 0);
+        FCITX_ASSERT(checkedActionsAre({}));
+    });
+}
+
+void testPinyinTabContinuousPin(Instance *instance) {
+    instance->eventDispatcher().schedule([instance]() {
+        auto *pinyin = instance->addonManager().addon("pinyin");
+        FCITX_ASSERT(pinyin);
+        auto *testfrontend = instance->addonManager().addon("testfrontend");
+        auto uuid =
+            testfrontend->call<ITestFrontend::createInputContext>("testapp");
+        auto *ic = instance->inputContextManager().findByUUID(uuid);
+        FCITX_ASSERT(ic);
+        instance->setCurrentInputMethod(ic, "pinyin", true);
+
+        auto typeString = [testfrontend, &uuid](std::string_view str) {
+            for (char c : str) {
+                testfrontend->call<ITestFrontend::keyEvent>(
+                    uuid, Key(std::string(1, c)), false);
+            }
+        };
+        auto getActions = [ic]() {
+            auto *tabbed = ic->inputPanel().candidateList()->toTabbed();
+            FCITX_ASSERT(tabbed);
+            auto actionSpan = tabbed->tabActions();
+            return std::vector<CandidateAction>{actionSpan.begin(),
+                                                actionSpan.end()};
+        };
+        auto triggerByName = [ic, &getActions](std::string_view name) {
+            auto actions = getActions();
+            auto it = std::ranges::find_if(actions, [name](const auto &action) {
+                return action.text() == name;
+            });
+            FCITX_ASSERT(it != actions.end()) << "Missing tab action: " << name;
+            ic->inputPanel().candidateList()->toTabbed()->triggerTabAction(
+                it->id());
+        };
+
+        typeString("wofangan");
+        findCandidateOrDie(ic, "我方案");
+
+        // Continuously pin "wo" -> "fan" -> "gan".
+        triggerByName("wo");
+        triggerByName("fan");
+        FCITX_ASSERT(ic->inputPanel().preedit().toString() == "wo fan gan");
+        FCITX_ASSERT(findCandidate(ic, "我反感") >= 0);
+        FCITX_ASSERT(findCandidate(ic, "我方案") < 0);
+        triggerByName("gan");
+        auto actions = getActions();
+        FCITX_ASSERT(actions.size() == 3);
+        FCITX_ASSERT(actions[0].text() == "单字");
+
+        // Selecting "我" keeps subsequent pins active.
+        findAndSelectCandidate(ic, "我");
+        FCITX_ASSERT(findCandidate(ic, "反感") >= 0);
+        FCITX_ASSERT(findCandidate(ic, "方案") < 0);
+
+        // LIFO BackSpace: unselect "我" -> unpin "gan" -> unpin "fan".
+        testfrontend->call<ITestFrontend::keyEvent>(
+            uuid, Key(FcitxKey_BackSpace), false);
+        FCITX_ASSERT(findCandidate(ic, "我反感") >= 0);
+        FCITX_ASSERT(findCandidate(ic, "我方案") < 0);
+        testfrontend->call<ITestFrontend::keyEvent>(
+            uuid, Key(FcitxKey_BackSpace), false);
+        testfrontend->call<ITestFrontend::keyEvent>(
+            uuid, Key(FcitxKey_BackSpace), false);
+        FCITX_ASSERT(findCandidate(ic, "我方案") >= 0);
+
+        // When BackSpaceToUnselect is disabled, BackSpace erases directly.
+        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("Escape"), false);
+        RawConfig config;
+        config.setValueByPath("BackSpaceToUnselect", "False");
+        pinyin->setConfig(config);
+        typeString("xian");
+        triggerByName("xi");
+        FCITX_ASSERT(ic->inputPanel().preedit().toString() == "xi an");
+        testfrontend->call<ITestFrontend::keyEvent>(
+            uuid, Key(FcitxKey_BackSpace), false);
+        FCITX_ASSERT(ic->inputPanel().preedit().toString() == "xi a");
+        config.setValueByPath("BackSpaceToUnselect", "True");
+        pinyin->setConfig(config);
+
+        // Active pin in the unselected part suppresses custom phrase lookup,
+        // while unpinned unselected input (including after partial selection)
+        // still matches custom phrases.
+        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("Escape"), false);
+        typeString("xian");
+        {
+            const auto xianIdx = findCandidateOrDie(ic, "西安");
+            auto *candidateList = ic->inputPanel().candidateList().get();
+            const auto &cand =
+                candidateList->toBulk()->candidateFromAll(xianIdx);
+            auto *actionable = candidateList->toActionable();
+            FCITX_ASSERT(actionable);
+            // Pin "西安" to top as custom phrase for "xian".
+            actionable->triggerAction(cand, 1);
+        }
+        FCITX_ASSERT(findCandidateOrDie(ic, "西安") == 0);
+
+        triggerByName("xian");
+        FCITX_ASSERT(findCandidate(ic, "西安") < 0);
+
+        testfrontend->call<ITestFrontend::keyEvent>(
+            uuid, Key(FcitxKey_BackSpace), false);
+        FCITX_ASSERT(findCandidateOrDie(ic, "西安") == 0);
+
+        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("Escape"), false);
+        typeString("nixian");
+        findAndSelectCandidate(ic, "你");
+        FCITX_ASSERT(findCandidateOrDie(ic, "西安") == 0);
+        triggerByName("xian");
+        FCITX_ASSERT(findCandidate(ic, "西安") < 0);
+        testfrontend->call<ITestFrontend::keyEvent>(
+            uuid, Key(FcitxKey_BackSpace), false);
+        FCITX_ASSERT(findCandidateOrDie(ic, "西安") == 0);
+        {
+            auto *candidateList = ic->inputPanel().candidateList().get();
+            const auto &cand = candidateList->toBulk()->candidateFromAll(0);
+            candidateList->toActionable()->triggerAction(cand, 2);
+        }
+        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("Escape"), false);
     });
 }
 
@@ -434,6 +616,15 @@ void testPinyinTabFilterWithSeparator(Instance *instance) {
         FCITX_ASSERT(std::ranges::none_of(actionSpan, [](const auto &a) {
             return a.text().starts_with('\'');
         }));
+        auto anIt = std::ranges::find_if(
+            actionSpan, [](const auto &a) { return a.text() == "an"; });
+        FCITX_ASSERT(anIt != actionSpan.end());
+        tabbed->triggerTabAction(anIt->id());
+        FCITX_ASSERT(findCandidate(ic, "安") >= 0);
+        auto actionsAfter =
+            ic->inputPanel().candidateList()->toTabbed()->tabActions();
+        FCITX_ASSERT(actionsAfter.size() == 3);
+        FCITX_ASSERT(actionsAfter[0].text() == "单字");
     });
 }
 
@@ -587,6 +778,273 @@ void testVQuickPhraseTrigger(Instance *instance) {
     });
 }
 
+void testShuangpinSpell(Instance *instance) {
+    instance->eventDispatcher().schedule([instance]() {
+        auto *pinyin = instance->addonManager().addon("pinyin");
+        FCITX_ASSERT(pinyin);
+        auto *testfrontend = instance->addonManager().addon("testfrontend");
+        auto uuid =
+            testfrontend->call<ITestFrontend::createInputContext>("testapp");
+        auto *ic = instance->inputContextManager().findByUUID(uuid);
+        FCITX_ASSERT(ic);
+        instance->setCurrentInputMethod(ic, "shuangpin", true);
+
+        auto typeString = [&](std::string_view s) {
+            ic->reset();
+            for (char c : s) {
+                if (c == ';') {
+                    testfrontend->call<ITestFrontend::keyEvent>(
+                        uuid, Key(FcitxKey_semicolon), false);
+                } else if (c == '\'') {
+                    testfrontend->call<ITestFrontend::keyEvent>(
+                        uuid, Key(FcitxKey_apostrophe), false);
+                } else {
+                    testfrontend->call<ITestFrontend::keyEvent>(
+                        uuid, Key(std::string(1, c)), false);
+                }
+            }
+        };
+
+        auto findAsciiCandidate = [&]() -> std::string {
+            auto candList = ic->inputPanel().candidateList();
+            if (!candList) {
+                return "";
+            }
+            for (int i = 0; i < candList->toBulk()->totalSize(); i++) {
+                const auto text =
+                    candList->toBulk()->candidateFromAll(i).text().toString();
+                if (text.size() >= 2 &&
+                    std::ranges::all_of(
+                        text, [](unsigned char ch) { return ch < 0x80; })) {
+                    return text;
+                }
+            }
+            return "";
+        };
+
+        // 1. Valid 2-pair even-length and long English words in Ziranma.
+        for (const auto &[input, expected] : std::initializer_list<
+                 std::pair<std::string_view, std::string_view>>{
+                 {"code", "code"},
+                 {"time", "time"},
+                 {"mode", "mode"},
+                 {"diff", "diff"},
+                 {"repo", "repo"},
+                 {"dark", "dark"},
+                 {"gold", "gold"},
+                 {"dont", "don't"},
+                 {"cant", "can't"},
+                 {"docker", "docker"},
+                 {"config", "configuration"},
+                 {"developer", "developer"},
+                 {"wordl", "world"},
+                 {"systme", "system"},
+                 {"pyhton", "python"},
+                 {"githb", "GitHub"},
+                 {"the", "the"},
+                 {"in", "in"},
+                 {"im", "I'm"}}) {
+            typeString(input);
+            const int idx = findCandidateOrDie(ic, expected);
+            FCITX_ASSERT(idx >= 1) << "Expected " << expected
+                                   << " not to steal candidate 0 for " << input;
+        }
+        // Invalid 2-letter SP "in"/"im" should only keep exact match, not
+        // prefixes like "into"/"important".
+        typeString("in");
+        FCITX_ASSERT(findCandidate(ic, "into") < 0);
+        typeString("im");
+        FCITX_ASSERT(findCandidate(ic, "important") < 0);
+
+        // 2. Normal Chinese Shuangpin words and odd-length prefixes should not
+        // pollute candidates with English words.
+        for (const std::string_view zhInput :
+             {"n", "ni", "go", "ai", "nih", "nihk", "v", "vsg", "vsgo", "w",
+              "wom", "womf", "jnt", "uur", "uuruf", "xit", "renk", "loma",
+              "ni'hk"}) {
+            typeString(zhInput);
+            const auto asciiCand = findAsciiCandidate();
+            FCITX_ASSERT(asciiCand.empty())
+                << "Unexpected English candidate \"" << asciiCand
+                << "\" for Chinese Shuangpin input: " << zhInput;
+        }
+
+        // 3. Partial selection should only evaluate unselected text.
+        typeString("nihkwomf");
+        findAndSelectCandidate(ic, "你好");
+        FCITX_ASSERT(findAsciiCandidate().empty());
+
+        typeString("nihkcode");
+        findAndSelectCandidate(ic, "你好");
+        FCITX_ASSERT(findCandidateOrDie(ic, "code") >= 1);
+
+        // 4. Uppercase English stays at candidate 0.
+        testfrontend->call<ITestFrontend::pushCommitExpectation>("Apple");
+        typeString("Apple");
+        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("space"), false);
+
+        // 5. MS Shuangpin ';' (-ing) must not trigger English hints.
+        RawConfig config;
+        config.setValueByPath("ShuangpinProfile", "MS");
+        pinyin->setConfig(config);
+        typeString("m;tm");
+        FCITX_ASSERT(findAsciiCandidate().empty());
+
+        // 6. Xiaohe raw fallback ("public" -> "pu bl ic") must still suggest
+        // "public" (including when cursor splits a pair like "publi|c"), while
+        // cursor splitting a trailing raw fallback ("nib|l") must not leak the
+        // post-cursor raw fallback into prefix planning.
+        config.setValueByPath("ShuangpinProfile", "Xiaohe");
+        pinyin->setConfig(config);
+        typeString("public");
+        FCITX_ASSERT(findCandidateOrDie(ic, "public") >= 1);
+
+        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("Left"), false);
+        FCITX_ASSERT(findCandidateOrDie(ic, "public") >= 1);
+
+        typeString("nibl");
+        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("Left"), false);
+        FCITX_ASSERT(findAsciiCandidate().empty());
+
+        // Cursor splitting a valid Shuangpin pair should still hint English
+        // like full Pinyin, without polluting normal Chinese phrases.
+        config.setValueByPath("ShuangpinProfile", "Ziranma");
+        pinyin->setConfig(config);
+        typeString("python");
+        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("Left"), false);
+        FCITX_ASSERT(findCandidateOrDie(ic, "python") >= 1);
+
+        typeString("nihc");
+        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("Left"), false);
+        FCITX_ASSERT(findAsciiCandidate().empty());
+
+        // 7. Invalid Shuangpin should still suggest English when PartialSp is
+        // enabled, without polluting Chinese Jianpin.
+        config.setValueByPath("Fuzzy/PartialSp", "True");
+        pinyin->setConfig(config);
+        for (const auto &[input, expected] : std::initializer_list<
+                 std::pair<std::string_view, std::string_view>>{
+                 {"in", "in"},
+                 {"git", "git"},
+                 {"file", "file"},
+                 {"test", "test"},
+                 {"window", "window"}}) {
+            typeString(input);
+            FCITX_ASSERT(findCandidateOrDie(ic, expected) >= 1);
+        }
+        for (const std::string_view jpInput : {"vsgr", "vsgrm", "wm"}) {
+            typeString(jpInput);
+            FCITX_ASSERT(findAsciiCandidate().empty())
+                << "Unexpected English candidate for PartialSp input: "
+                << jpInput;
+        }
+
+        // Restore default Ziranma profile and PartialSp setting.
+        config.setValueByPath("Fuzzy/PartialSp", "False");
+        pinyin->setConfig(config);
+        ic->reset();
+    });
+}
+
+void testPinyinSpell(Instance *instance) {
+    instance->eventDispatcher().schedule([instance]() {
+        auto *testfrontend = instance->addonManager().addon("testfrontend");
+        auto uuid =
+            testfrontend->call<ITestFrontend::createInputContext>("testapp");
+        auto *ic = instance->inputContextManager().findByUUID(uuid);
+        FCITX_ASSERT(ic);
+        instance->setCurrentInputMethod(ic, "pinyin", true);
+
+        auto typeString = [&](std::string_view s) {
+            ic->reset();
+            for (char c : s) {
+                if (c == '\'') {
+                    testfrontend->call<ITestFrontend::keyEvent>(
+                        uuid, Key(FcitxKey_apostrophe), false);
+                } else {
+                    testfrontend->call<ITestFrontend::keyEvent>(
+                        uuid, Key(std::string(1, c)), false);
+                }
+            }
+        };
+
+        auto findAsciiCandidate = [&]() -> std::string {
+            auto candList = ic->inputPanel().candidateList();
+            if (!candList) {
+                return "";
+            }
+            for (int i = 0; i < candList->toBulk()->totalSize(); i++) {
+                const auto text =
+                    candList->toBulk()->candidateFromAll(i).text().toString();
+                if (text.size() >= 2 &&
+                    std::ranges::all_of(
+                        text, [](unsigned char ch) { return ch < 0x80; })) {
+                    return text;
+                }
+            }
+            return "";
+        };
+
+        // 1. Common English words (valid Pinyin, mixed consonant clusters,
+        // i/u/v starts, and consonant-only tech acronyms) should be suggested
+        // without stealing candidate 0.
+        for (const auto &[input, expected] : std::initializer_list<
+                 std::pair<std::string_view, std::string_view>>{
+                 {"code", "code"},     {"mode", "mode"},
+                 {"diff", "diff"},     {"repo", "repo"},
+                 {"header", "header"}, {"manage", "manage"},
+                 {"docker", "docker"}, {"config", "configuration"},
+                 {"github", "GitHub"}, {"china", "china"},
+                 {"human", "human"},   {"sense", "sense"},
+                 {"range", "range"},   {"the", "the"},
+                 {"in", "in"},         {"im", "I'm"},
+                 {"wordl", "world"},   {"shoudl", "should"},
+                 {"systme", "system"}, {"pyhton", "python"},
+                 {"githb", "GitHub"},  {"ssh", "SSH"},
+                 {"xml", "XML"},       {"html", "HTML"},
+                 {"http", "HTTP"}}) {
+            typeString(input);
+            const int idx = findCandidateOrDie(ic, expected);
+            FCITX_ASSERT(idx >= 1) << "Expected " << expected
+                                   << " not to steal candidate 0 for " << input;
+        }
+        // Invalid 2-letter Pinyin "in"/"im" should only keep exact match, not
+        // prefixes like "into"/"important".
+        typeString("in");
+        FCITX_ASSERT(findCandidate(ic, "into") < 0);
+        typeString("im");
+        FCITX_ASSERT(findCandidate(ic, "important") < 0);
+
+        // 2. Normal full Pinyin words (including short-syllable words that
+        // legacy weights falsely triggered on), single valid syllables,
+        // Jianpin abbreviations, and separator inputs should not pollute
+        // candidates with English words.
+        for (const std::string_view zhInput :
+             {"a",       "ni",     "nihao", "zhongguo", "wode",  "yige",
+              "shurufa", "woaini", "tade",  "bude",     "cant",  "lvyou",
+              "nvren",   "nvxing", "hao",   "shang",    "sheng", "cha",
+              "wen",     "zg",     "bzd",   "wsm",      "zgr",   "srf",
+              "wm",      "xi'an"}) {
+            typeString(zhInput);
+            const auto asciiCand = findAsciiCandidate();
+            FCITX_ASSERT(asciiCand.empty())
+                << "Unexpected English candidate \"" << asciiCand
+                << "\" for Chinese Pinyin input: " << zhInput;
+        }
+
+        // 3. Partial selection should only evaluate unselected text.
+        typeString("nihaowode");
+        findAndSelectCandidate(ic, "你好");
+        FCITX_ASSERT(findAsciiCandidate().empty());
+
+        typeString("nihaocode");
+        findAndSelectCandidate(ic, "你好");
+        FCITX_ASSERT(findCandidateOrDie(ic, "code") >= 1);
+
+        ic->reset();
+    });
+}
+
 void testPunctuationWithCursorAtBeginning(Instance *instance) {
     instance->eventDispatcher().schedule([instance]() {
         auto *testfrontend = instance->addonManager().addon("testfrontend");
@@ -696,10 +1154,13 @@ int main() {
     testForget(&instance);
     testActionInStrokeFilter(&instance);
     testPinyinTabFilter(&instance);
+    testPinyinTabContinuousPin(&instance);
     testPinyinTabFilterWithSeparator(&instance);
     testPin(&instance);
     testQuickPhraseTrigger(&instance);
     testVQuickPhraseTrigger(&instance);
+    testPinyinSpell(&instance);
+    testShuangpinSpell(&instance);
     testPunctuationWithCursorAtBeginning(&instance);
     testPunctuation(&instance);
     instance.exec();

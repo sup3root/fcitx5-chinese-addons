@@ -17,6 +17,7 @@
 #include "pinyinhelper_public.h"
 #include "punctuation_public.h"
 #include "spell_public.h"
+#include "spellhint.h"
 #include "workerthread.h"
 #include <algorithm>
 #include <cassert>
@@ -138,52 +139,6 @@ predictCandidateList(PinyinEngine *engine, const std::vector<T> &words) {
         candidateList->setGlobalCursorIndex(0);
     }
     return candidateList;
-}
-
-std::tuple<bool, int> englishNess(const std::string &input, bool sp) {
-    const auto pys = stringutils::split(input, " ");
-    constexpr int fullWeight = -2;
-    constexpr int shortWeight = 3;
-    constexpr int invalidWeight = 6;
-    constexpr int defaultWeight = shortWeight;
-    int weight = 0;
-    if (std::ranges::any_of(input, charutils::isupper)) {
-        return {true,
-                std::max<size_t>(1, ((invalidWeight * pys.size()) + 7) / 10)};
-    }
-
-    for (const auto &py : pys) {
-        if (sp) {
-            if (py.size() == 2) {
-                weight += fullWeight / 2;
-            } else {
-                weight += invalidWeight;
-            }
-        } else {
-            if (py == "ng") {
-                weight += fullWeight;
-            } else {
-                auto firstChr = py[0];
-                if (firstChr == '\'') {
-                    return {false, 0};
-                }
-                if (firstChr == 'i' || firstChr == 'u' || firstChr == 'v') {
-                    weight += invalidWeight;
-                } else if (py.size() <= 2) {
-                    weight += shortWeight;
-                } else if (py.find_first_of("aeiou") != std::string::npos) {
-                    weight += fullWeight;
-                } else {
-                    weight += defaultWeight;
-                }
-            }
-        }
-    }
-
-    if (weight < 0) {
-        return {false, 0};
-    }
-    return {false, (weight + 7) / 10};
 }
 
 bool isStroke(const std::string &input) {
@@ -527,6 +482,8 @@ void PinyinEngine::updatePuncCandidate(
 
 void PinyinEngine::updateUI(InputContext *inputContext) {
     auto *state = inputContext->propertyFor(&factory_);
+    auto *oldTabbed = currentPinyinTabbed(inputContext);
+    const bool singleCharFilter = oldTabbed && oldTabbed->singleCharFilter();
     inputContext->inputPanel().reset();
     // Use const ref to avoid accidentally change anything.
     const auto &context = state->context_;
@@ -565,6 +522,7 @@ void PinyinEngine::updateUI(InputContext *inputContext) {
         // Precompute some values.
         const auto selectedLength = context.selectedLength();
         const auto selectedSentence = context.selectedSentence();
+        const bool hasPinnedPinyin = context.pinnedEnd() > selectedLength;
 
         const bool fullResult = (context.cursor() == context.size() ||
                                  context.cursor() == context.selectedLength());
@@ -579,36 +537,34 @@ void PinyinEngine::updateUI(InputContext *inputContext) {
                            std::unique_ptr<PinyinAbstractCandidateWord>>
             customCandidateMap;
         /// Create custom phrase candidate {{{
-        do {
-            const auto *results = customPhrase_.lookup(pyBeforeCursor);
-            if (!results) {
-                break;
-            }
-            for (const auto &result : *results) {
-                if (result.order() <= 0) {
-                    continue;
+        if (!hasPinnedPinyin) {
+            if (const auto *results = customPhrase_.lookup(pyBeforeCursor)) {
+                for (const auto &result : *results) {
+                    if (result.order() <= 0) {
+                        continue;
+                    }
+                    auto phrase = result.evaluate(
+                        [this, inputContext](std::string_view key) {
+                            return evaluateCustomPhrase(inputContext, key);
+                        });
+                    if (customCandidateMap.contains(phrase)) {
+                        continue;
+                    }
+                    std::string customPhrase =
+                        result.isDynamic() ? result.value() : phrase;
+                    customCandidateMap.emplace(
+                        phrase, std::make_unique<CustomPhraseCandidateWord>(
+                                    this, pyBeforeCursor.size(),
+                                    CandidateOrder{result.order() - 1,
+                                                   customCandidateMap.size()},
+                                    phrase, std::move(customPhrase)));
                 }
-                auto phrase =
-                    result.evaluate([this, inputContext](std::string_view key) {
-                        return evaluateCustomPhrase(inputContext, key);
-                    });
-                if (customCandidateMap.contains(phrase)) {
-                    continue;
-                }
-                std::string customPhrase =
-                    result.isDynamic() ? result.value() : phrase;
-                customCandidateMap.emplace(
-                    phrase, std::make_unique<CustomPhraseCandidateWord>(
-                                this, pyBeforeCursor.size(),
-                                CandidateOrder{result.order() - 1,
-                                               customCandidateMap.size()},
-                                phrase, std::move(customPhrase)));
             }
-        } while (false);
+        }
         /// }}}
 
         /// Create cloud candidate. {{{
-        if (*config_.cloudPinyinEnabled && cloudpinyin() &&
+        if (!hasPinnedPinyin && *config_.cloudPinyinEnabled && cloudpinyin() &&
             !inputContext->capabilityFlags().testAny(
                 CapabilityFlag::PasswordOrSensitive) &&
             fullResult) {
@@ -636,40 +592,38 @@ void PinyinEngine::updateUI(InputContext *inputContext) {
         /// Create spell candidate {{{
         auto [parsedPy, parsedPyCursor] = state->context_.preeditWithCursor(
             libime::PinyinPreeditMode::RawText);
-        if (*config_.spellEnabled && spell() &&
+        if (!hasPinnedPinyin && *config_.spellEnabled && spell() &&
             parsedPyCursor >= selectedSentence.size() &&
             selectedLength <= context.cursor()) {
-            auto [hasUpper, engNess] =
-                englishNess(parsedPy, context.useShuangpin());
-            if (engNess) {
-                parsedPyCursor -= selectedSentence.length();
-                parsedPy = parsedPy.substr(
-                    selectedSentence.size(),
-                    parsedPyCursor > selectedSentence.length()
-                        ? parsedPyCursor - selectedSentence.length()
-                        : std::string::npos);
+            const auto parsedPyLength =
+                parsedPyCursor > selectedSentence.size()
+                    ? parsedPyCursor - selectedSentence.size()
+                    : std::string::npos;
+            const std::string_view unselectedParsedPy =
+                std::string_view(parsedPy).substr(selectedSentence.size(),
+                                                  parsedPyLength);
+            const auto plan =
+                context.useShuangpin()
+                    ? shuangpinSpellHintPlan(pyBeforeCursor, unselectedParsedPy,
+                                             pinyinCandidates[0],
+                                             *config_.fuzzyConfig->partialSp)
+                    : pinyinSpellHintPlan(pyBeforeCursor, unselectedParsedPy,
+                                          pinyinCandidates[0]);
+            if (plan.enabled()) {
                 auto results = spell()->call<ISpell::hintWithOptions>(
-                    "en", SpellProvider::Custom, pyBeforeCursor, engNess,
-                    SpellHintOption::NoInflection);
-
-                // Our hint doesn't work well with mixed case, so, always put a
-                // word as is.
-                if (hasUpper && !pyBeforeCursor.empty()) {
-                    if (std::ranges::none_of(
-                            results, [&pyBeforeCursor](const auto &result) {
-                                return result.second == pyBeforeCursor;
-                            })) {
-                        if (!charutils::isupper(pyBeforeCursor[0])) {
-                            results.emplace(results.begin(), pyBeforeCursor,
-                                            pyBeforeCursor);
-                        } else {
-                            results.emplace_back(pyBeforeCursor,
-                                                 pyBeforeCursor);
-                        }
-                    }
+                    "en", SpellProvider::Custom, pyBeforeCursor, plan.limit,
+                    plan.options);
+                std::vector<std::pair<std::string, std::string>> exactMatch;
+                if (needsExactSpellMatch(results, pyBeforeCursor, plan)) {
+                    exactMatch = spell()->call<ISpell::hintWithOptions>(
+                        "en", SpellProvider::Custom, pyBeforeCursor, 1,
+                        SpellHintOptions{SpellHintOption::NoInflection,
+                                         SpellHintOption::ExactOnly});
                 }
+                finalizeSpellHintResults(results, pyBeforeCursor, plan,
+                                         exactMatch);
 
-                int position = hasUpper ? 0 : 1;
+                int position = plan.hasUpper ? 0 : 1;
                 for (const auto &result : results) {
                     const auto &word = result.second;
                     if (customCandidateMap.contains(word)) {
@@ -686,8 +640,8 @@ void PinyinEngine::updateUI(InputContext *inputContext) {
         /// }}}
 
         /// Create stroke candidate {{{
-        if (*config_.strokeCandidateEnabled && pinyinhelper() &&
-            context.selectedLength() == 0 && fullResult &&
+        if (!hasPinnedPinyin && *config_.strokeCandidateEnabled &&
+            pinyinhelper() && context.selectedLength() == 0 && fullResult &&
             isStroke(context.userInput())) {
             int limit = (context.userInput().size() + 4) / 5;
             limit = std::min(limit, 3);
@@ -846,15 +800,22 @@ void PinyinEngine::updateUI(InputContext *inputContext) {
         }
 
         candidateList->setSelectionKey(selectionKeys_);
-        if (!candidateList->empty()) {
-            candidateList->setGlobalCursorIndex(0);
-        }
         candidateList->setActionableImpl(
             std::make_unique<PinyinActionableCandidateList>(this,
                                                             inputContext));
-        candidateList->setTabbedImpl(
-            std::make_unique<PinyinTabbedCandidateList>(this, inputContext,
-                                                        candidateList.get()));
+        auto tabbed = std::make_unique<PinyinTabbedCandidateList>(
+            this, inputContext, candidateList.get(), singleCharFilter);
+        auto *tabbedPtr = tabbed.get();
+        candidateList->setTabbedImpl(std::move(tabbed));
+        if (tabbedPtr->hasFilter()) {
+            candidateList->setFilter(
+                [tabbedPtr](const CandidateWord &candidate) -> bool {
+                    return tabbedPtr->filter(candidate);
+                });
+        }
+        if (!candidateList->empty()) {
+            candidateList->setGlobalCursorIndex(0);
+        }
         inputPanel.setCandidateList(std::move(candidateList));
     } while (0);
     inputContext->updatePreedit();
@@ -1858,10 +1819,10 @@ bool PinyinEngine::handleStrokeFilter(
         return true;
     }
     if (event.key().check(FcitxKey_BackSpace)) {
-        // Do backspace is stroke is not empty.
+        // Do backspace if stroke is not empty.
         if (!pinyinTabbed->popStroke()) {
             // Exit stroke mode when stroke buffer is empty.
-            updateUI(inputContext);
+            pinyinTabbed->resetStrokeFilterMode();
         }
         return true;
     }
@@ -2250,7 +2211,7 @@ void PinyinEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &event) {
         // key to handle when it is not empty.
         if (event.key().check(FcitxKey_BackSpace)) {
             if (*config_.useBackSpaceToUnselect &&
-                state->context_.selectedLength()) {
+                state->context_.canCancel()) {
                 state->context_.cancel();
             } else {
                 state->context_.backspace();
